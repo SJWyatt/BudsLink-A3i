@@ -117,8 +117,10 @@ export const ConfigureWindow = GObject.registerClass({
             if (this._eqDropdown) {
                 this._eqDropdown.selected_item = this._settingsItems['eq-mode'];
                 this._presetRow.selected_item = this._settingsItems['eq-preset'];
-                this._hearTypeRow.selected_item = this._settingsItems['hearid-type'];
-                this._genreRow.selected_item = this._settingsItems['hearid-genre'];
+                if (this._hearTypeRow) {
+                    this._hearTypeRow.selected_item = this._settingsItems['hearid-type'];
+                    this._genreRow.selected_item = this._settingsItems['hearid-genre'];
+                }
                 this._eq?.setValues(this._settingsItems['eq-custom']);
                 this._hearEq?.setValues(this._settingsItems['hearid-custom']);
                 this._updateEqualizerRows();
@@ -368,11 +370,19 @@ export const ConfigureWindow = GObject.registerClass({
 
         this._addSwitch(group, 'surround-sound', _('Spatial Audio'), '');
 
+        const hasHearId = eqInfo.hearId !== false;
+        const modeOptions = [_('HearID Sound'), _('Default'), _('Custom Equalizer')];
+        const modeValues = ['hearid', 'default', 'custom'];
+        if (!hasHearId) {
+            modeOptions.shift();
+            modeValues.shift();
+        }
+
         this._eqDropdown = new DropDownRowWidget({
             title: _('Mode'),
             subtitle: _('Change the sound signature'),
-            options: [_('HearID Sound'), _('Default'), _('Custom Equalizer')],
-            values: ['hearid', 'default', 'custom'],
+            options: modeOptions,
+            values: modeValues,
             initialValue: this._settingsItems['eq-mode'],
             hasButton: true,
             buttonIcon: 'bbm-eq-symbolic',
@@ -453,7 +463,14 @@ export const ConfigureWindow = GObject.registerClass({
         });
         group.add(this._presetRow);
 
-        // HearID: initial curve, custom curve or the curve of a favourite music genre
+        if (hasHearId)
+            this._addHearIdRows(group, createEqualizer, presetLabels, presetValues);
+
+        this._updateEqualizerRows();
+    }
+
+    // HearID: initial curve, custom curve or the curve of a favourite music genre
+    _addHearIdRows(group, createEqualizer, presetLabels, presetValues) {
         this._hearTypeRow = new DropDownRowWidget({
             title: _('HearID'),
             options: [_('Initial Curve'), _('Custom HearID'), _('Favorite Music Genre')],
@@ -490,8 +507,6 @@ export const ConfigureWindow = GObject.registerClass({
                 this._updateGsettings('hearid-genre', value);
         });
         group.add(this._genreRow);
-
-        this._updateEqualizerRows();
     }
 
     _presetLabels() {
@@ -593,9 +608,11 @@ export const ConfigureWindow = GObject.registerClass({
         this._saveProfileRow.visible = mode === 'custom';
         this._refreshProfileRow();
         this._presetRow.visible = mode === 'default';
-        this._hearTypeRow.visible = mode === 'hearid';
-        this._genreRow.visible = mode === 'hearid' &&
-                this._settingsItems['hearid-type'] === 'genre';
+        if (this._hearTypeRow) {
+            this._hearTypeRow.visible = mode === 'hearid';
+            this._genreRow.visible = mode === 'hearid' &&
+                    this._settingsItems['hearid-type'] === 'genre';
+        }
     }
 
     _addTouchControls(page) {
@@ -623,8 +640,14 @@ export const ConfigureWindow = GObject.registerClass({
             page.add(group);
 
             for (const [press, pressTitle] of presses) {
+                // Models may limit the actions per press kind. Custom stays so an action
+                // set elsewhere can still be shown.
+                const allowed = this._modelData.buttons.actions?.[press];
+                const indices = [...actionValues.keys()].filter(index =>
+                    !allowed || allowed.includes(actionValues[index]) ||
+                    actionValues[index] === TouchActionCustom);
                 this._addDropdown(group, `gesture-${press}-${side}`, pressTitle, '',
-                    actionLabels, actionValues);
+                    indices.map(i => actionLabels[i]), indices.map(i => actionValues[i]));
             }
         }
 

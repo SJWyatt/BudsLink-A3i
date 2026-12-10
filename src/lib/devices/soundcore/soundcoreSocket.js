@@ -8,10 +8,9 @@ import {
     Cmd, CmdDual, Rsp, HEADER_LEN, DIRECTION_DEVICE_TO_HOST, buildPacket, checksum,
     encodeSoundModes, decodeDualDevices, macToBytes, ButtonId, ButtonSide, TouchActionId,
     touchActionFromId, ActionDisabled, EQ_BLOCK_LENGTH, decodeEqualizer,
-    equalizerInfo, encodeEqualizer, equalizerForMode, decodeSoundModes
+    equalizerInfo, encodeEqualizer, equalizerForMode, decodeSoundModes, soundModesLength,
+    EQ_BASIC_BLOCK_LENGTH, decodeBasicEqualizer, encodeBasicEqualizer
 } from './soundcoreConfig.js';
-
-const SOUND_MODES_LENGTH = 7;
 
 // The earbuds drop commands that arrive in quick succession
 const TX_INTERVAL_MS = 250;
@@ -75,7 +74,13 @@ export const SoundcoreSocket = GObject.registerClass({
     }
 
     setSoundModes(modes) {
-        this._send(buildPacket(Cmd.SET_SOUND_MODES, encodeSoundModes(modes)), 'sound-modes');
+        this._send(buildPacket(Cmd.SET_SOUND_MODES,
+            encodeSoundModes(modes, this._modelData.soundModesFormat)), 'sound-modes');
+    }
+
+    _decodeSoundModes(bytes) {
+        return decodeSoundModes(bytes.slice(0, soundModesLength(this._modelData)),
+            this._modelData.soundModesFormat);
     }
 
     processData(bytes) {
@@ -125,8 +130,9 @@ export const SoundcoreSocket = GObject.registerClass({
             this._scheduleInitialDualRequest(100);
         } else if (command === Rsp.DUAL_DEVICES) {
             this._handleDualDevices(body);
-        } else if (command === Rsp.SOUND_MODES_CHANGED && body.length >= SOUND_MODES_LENGTH) {
-            this._callbacks.updateSoundModes(decodeSoundModes(body));
+        } else if (command === Rsp.SOUND_MODES_CHANGED &&
+                body.length >= soundModesLength(this._modelData)) {
+            this._callbacks.updateSoundModes(this._decodeSoundModes(body));
         }
     }
 
@@ -166,8 +172,7 @@ export const SoundcoreSocket = GObject.registerClass({
             this.requestDualDevices();
         }
 
-        const modes = body.slice(m.soundModesOffset, m.soundModesOffset + SOUND_MODES_LENGTH);
-        this._callbacks.updateSoundModes(decodeSoundModes(modes));
+        this._callbacks.updateSoundModes(this._decodeSoundModes(body.slice(m.soundModesOffset)));
     }
 
     _handleDualDevices(body) {
@@ -306,7 +311,14 @@ export const SoundcoreSocket = GObject.registerClass({
     }
 
     setAmbientCycle(mask) {
-        this._send(buildPacket(Cmd.SET_AMBIENT_CYCLE, [mask << 4 | mask]));
+        // Models with a single mask use it for both TWS states; the others have one per
+        // nibble
+        const value = this._modelData.ambientCycleFormat === 'single' ? mask : mask << 4 | mask;
+        this._send(buildPacket(Cmd.SET_AMBIENT_CYCLE, [value]));
+    }
+
+    _isBasicEqualizer() {
+        return this._modelData.equalizer?.format === 'basic';
     }
 
     _emitEqualizer(body) {
@@ -314,8 +326,11 @@ export const SoundcoreSocket = GObject.registerClass({
         if (!m.equalizer)
             return;
 
-        const eq = decodeEqualizer(body.slice(m.equalizer.offset,
-            m.equalizer.offset + EQ_BLOCK_LENGTH));
+        const eq = this._isBasicEqualizer()
+            ? decodeBasicEqualizer(body.slice(m.equalizer.offset,
+                m.equalizer.offset + EQ_BASIC_BLOCK_LENGTH))
+            : decodeEqualizer(body.slice(m.equalizer.offset,
+                m.equalizer.offset + EQ_BLOCK_LENGTH));
         this._equalizer = eq;
         this._callbacks.updateEqualizer(equalizerInfo(eq, m.equalizer.freqs.length));
     }
@@ -326,6 +341,17 @@ export const SoundcoreSocket = GObject.registerClass({
 
         // Everything but the changed parts is sent back exactly as the earbuds reported it
         const next = equalizerForMode(this._equalizer, settings);
+        if (this._isBasicEqualizer()) {
+            const eqBody = encodeBasicEqualizer(next);
+            if (!eqBody) {
+                this._log.info('No equalizer channel reported, not sending equalizer');
+                return;
+            }
+            this._equalizer = next;
+            this._send(buildPacket(Cmd.SET_EQUALIZER_BASIC, eqBody));
+            return;
+        }
+
         this._equalizer = next;
         this._send(buildPacket(Cmd.SET_EQUALIZER, encodeEqualizer(next)));
     }
@@ -341,8 +367,10 @@ export const SoundcoreSocket = GObject.registerClass({
             battery1Status: status(body[offset + 2]),
             battery2Level: percent(body[offset + 1], m.batteryMaxLevel),
             battery2Status: status(body[offset + 3]),
-            battery3Level: percent(body[m.caseBatteryOffset], m.caseBatteryMaxLevel),
-            battery3Status: 'discharging',
+            ...m.batteryCase && {
+                battery3Level: percent(body[m.caseBatteryOffset], m.caseBatteryMaxLevel),
+                battery3Status: 'discharging',
+            },
         });
     }
 

@@ -2,10 +2,12 @@
 
 import Liberty4NC from './deviceConfigs/Liberty-4-NC.js';
 import Liberty5Pro from './deviceConfigs/Liberty-5-Pro.js';
+import LifeA3i from './deviceConfigs/Life-A3i.js';
 
 export const SoundcoreConfiguration = [
     Liberty4NC,
     Liberty5Pro,
+    LifeA3i,
 ];
 
 export const SoundcoreVendorUuidPrefix = '0cf12d31-fac3-4553-bd80-d6832e7b';
@@ -29,6 +31,7 @@ export const Cmd = {
     SET_BUTTON_ACTION: [0x04, 0x81],
     SET_AMBIENT_CYCLE: [0x06, 0x82],
     SET_EQUALIZER: [0x03, 0x87],
+    SET_EQUALIZER_BASIC: [0x02, 0x83],
 };
 
 export const CmdDual = {
@@ -85,8 +88,21 @@ export function buildPacket(command, body = []) {
     return packet;
 }
 
-/** Decodes the 7 byte SoundModes field of a state update body. */
-export function decodeSoundModes(bytes) {
+// Length of the sound modes field of the state update body, by soundModesFormat
+export const SoundModesLength = {
+    extended: 7,
+    basic: 4,
+};
+
+export function soundModesLength(modelData) {
+    return SoundModesLength[modelData.soundModesFormat ?? 'extended'];
+}
+
+/** Decodes the sound modes field of a state update body in the model's format. */
+export function decodeSoundModes(bytes, format = 'extended') {
+    if (format === 'basic')
+        return decodeBasicSoundModes(bytes);
+
     return {
         ambient: bytes[0],
         manualNcLevel: bytes[1] >> 4,
@@ -99,7 +115,30 @@ export function decodeSoundModes(bytes) {
     };
 }
 
-export function encodeSoundModes(modes) {
+/**
+ * Decodes the 4 byte sound modes field used by simpler models: ambient mode, noise canceling
+ * mode, transparency mode and custom noise canceling. Only ambient mode is exposed; the other
+ * bytes are sent back as the earbuds reported them.
+ */
+function decodeBasicSoundModes(bytes) {
+    return {
+        ambient: bytes[0],
+        transparencyMode: bytes[2],
+        basicRaw: bytes.slice(0, SoundModesLength.basic),
+    };
+}
+
+function encodeBasicSoundModes(modes) {
+    const bytes = [...modes.basicRaw];
+    bytes[0] = modes.ambient;
+    bytes[2] = modes.transparencyMode;
+    return bytes;
+}
+
+export function encodeSoundModes(modes, format = 'extended') {
+    if (format === 'basic')
+        return encodeBasicSoundModes(modes);
+
     const bytes = [
         modes.ambient,
         modes.manualNcLevel << 4 | modes.adaptiveNcLevel,
@@ -328,6 +367,54 @@ function applyDrc(tenthsDb) {
 
 function channelToTenths(bytes) {
     return bytes.map(b => b + EQ_MIN);
+}
+
+// Length of the equalizer block of the state packet for the 'basic' equalizer format:
+// preset id (2, LE) followed by 2 channels of 10 band bytes
+export const EQ_BASIC_BLOCK_LENGTH = 2 + 2 * EQ_BANDS;
+
+/**
+ * Decodes the 'basic' equalizer block into the same shape as decodeEqualizer, with HearID
+ * permanently disabled, so the mode handling can be shared.
+ */
+export function decodeBasicEqualizer(block) {
+    const channel = start => {
+        const bytes = block.slice(start, start + EQ_BANDS);
+        return bytes[0] === EQ_ABSENT ? null : bytes;
+    };
+    return {
+        presetId: block[0] | block[1] << 8,
+        eq: [channel(2), channel(12)],
+        unknown1: 0,
+        hearEnabled: false,
+        hearCurve: [null, null],
+        time: [0, 0, 0, 0],
+        hearType: HearIdType.INITIAL,
+        customCurve: [null, null],
+        music: 0,
+    };
+}
+
+/**
+ * Body of the 02 83 set equalizer command: preset id, the bands of both earbuds, then the
+ * dynamic range compressed bands of both earbuds.
+ */
+export function encodeBasicEqualizer(eq) {
+    // The earbuds may report only one channel; both play the same curve
+    const shared = eq.eq.find(channel => channel);
+    if (!shared)
+        return null;
+
+    const channels = eq.eq.map(channel => channel ?? shared);
+    return [
+        eq.presetId & 0xFF, eq.presetId >> 8,
+        ...channels.flat(),
+        ...channels.flatMap(channel => {
+            const bytes = bandsToBytes(applyDrc(channelToTenths(channel)));
+            bytes[EQ_BANDS - 1] = 0;
+            return bytes;
+        }),
+    ];
 }
 
 /** Body of the set equalizer command for the given (modified) decoded equalizer state */
